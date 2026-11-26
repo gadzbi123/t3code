@@ -56,6 +56,7 @@ import {
   makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import { AcpRegistryAdapterV2Driver } from "@t3tools/provider-acp-registry/server";
 import {
   ACP_REGISTRY_PROVIDER,
@@ -263,6 +264,7 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
       ? replayRuntime
       : yield* makeReplay(replacementEntries, "replacement");
   let started = false;
+  const usageLimits: Array<ProviderUsageLimitsReport> = [];
   const adapterOptions = {
     selfInvocation: yield* resolveSelfInvocation(),
     instanceId,
@@ -270,6 +272,8 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
       typeof agentId === "string" ? { agentId } : agentId,
     ),
     environment: {},
+    onUsageLimits: (report: ProviderUsageLimitsReport) =>
+      Effect.sync(() => void usageLimits.push(report)),
     ...(continuationEnabled ? { continuationRequests } : {}),
     makeRuntime: (runtimeInput: Parameters<typeof replayRuntime>[0]) => {
       onTermination = runtimeInput.onTermination;
@@ -395,6 +399,7 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
     offers,
     offered,
     outgoing,
+    usageLimits,
     terminate: () =>
       onTermination(
         new EffectAcpErrors.AcpTransportError({
@@ -2235,6 +2240,18 @@ describe("AcpRegistryAdapterV2", () => {
         },
         sessionEvent("assistant.turn_start"),
         update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
+        {
+          type: "emit_inbound",
+          frame: {
+            kind: "notification",
+            method: "github.com/copilot/sessionEvent",
+            params: {
+              sessionId,
+              type: "assistant.usage",
+              data: { model: "claude-sonnet-5.5", quotaSnapshots },
+            },
+          },
+        },
         sessionEvent("assistant.idle"),
         {
           type: "emit_inbound",
@@ -2246,6 +2263,25 @@ describe("AcpRegistryAdapterV2", () => {
         },
         update({ sessionUpdate: "session_info_update", title: `after ${text}` }),
       ];
+      // Copilot CLI 1.0.115's account quotas: unlimited chat and completions, metered premium requests.
+      const unlimited = {
+        isUnlimitedEntitlement: true,
+        entitlementRequests: -1,
+        usedRequests: 0,
+        remainingPercentage: 100,
+        resetDate: "2026-12-01T00:00:00Z",
+      };
+      const quotaSnapshots = {
+        chat: unlimited,
+        completions: unlimited,
+        premium_interactions: {
+          isUnlimitedEntitlement: false,
+          entitlementRequests: 8000,
+          usedRequests: 728,
+          remainingPercentage: 90.9,
+          resetDate: "2026-12-01T00:00:00Z",
+        },
+      };
       const session = yield* openClaudeReplaySession(
         [
           {
@@ -2332,6 +2368,21 @@ describe("AcpRegistryAdapterV2", () => {
             reasoningTokens: 0,
           },
         ],
+      );
+      assert.deepEqual(
+        session.usageLimits.map(({ windows, complete }) => ({ windows, complete })),
+        Array.from({ length: 2 }, () => ({
+          complete: true,
+          windows: [
+            {
+              id: "premium_interactions",
+              kind: "monthly" as const,
+              label: "Premium requests",
+              usedPercent: 9.1,
+              resetsAt: "2026-12-01T00:00:00.000Z",
+            },
+          ],
+        })),
       );
     }).pipe(Effect.provide(layerTest)),
   );

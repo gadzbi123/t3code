@@ -1,4 +1,8 @@
+import type { ProviderUsageLimitsUpdate, ServerProviderUsageWindow } from "@t3tools/contracts";
+import { clampPercent } from "@t3tools/provider-core/server/usageLimits";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as AcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
@@ -26,9 +30,52 @@ export const copilotClientCapabilitiesMeta = {
       "assistant.turn_start",
       "assistant.idle",
       "tool.execution_start",
+      "assistant.usage",
     ],
   },
 };
+
+const COPILOT_QUOTA_LABELS: Readonly<Record<string, string>> = {
+  premium_interactions: "Premium requests",
+  chat: "Chat",
+  completions: "Code completions",
+};
+
+const CopilotQuotaSnapshot = Schema.Struct({
+  isUnlimitedEntitlement: Schema.Boolean,
+  entitlementRequests: Schema.Number,
+  usedRequests: Schema.Number,
+  resetDate: Schema.optionalKey(Schema.String),
+});
+const decodeQuotaSnapshots = Schema.decodeUnknownOption(
+  Schema.Record(Schema.String, CopilotQuotaSnapshot),
+);
+
+/**
+ * The account quotas the Copilot API reports with each model call (`assistant.usage`), as monthly
+ * limit windows. Unlimited quotas have no meaningful share and are left out.
+ */
+function copilotQuotaWindows(quotaSnapshots: unknown): ServerProviderUsageWindow[] {
+  const snapshots = Option.getOrUndefined(decodeQuotaSnapshots(quotaSnapshots)) ?? {};
+  return Object.entries(snapshots).flatMap(([quotaId, snapshot]) => {
+    if (snapshot.isUnlimitedEntitlement || snapshot.entitlementRequests <= 0) return [];
+    const resetsAt =
+      snapshot.resetDate === undefined
+        ? undefined
+        : Option.getOrUndefined(
+            Option.map(DateTime.make(snapshot.resetDate), (date) => DateTime.formatIso(date)),
+          );
+    return [
+      {
+        id: quotaId,
+        kind: "monthly" as const,
+        label: COPILOT_QUOTA_LABELS[quotaId] ?? quotaId,
+        usedPercent: clampPercent((snapshot.usedRequests / snapshot.entitlementRequests) * 100),
+        ...(resetsAt === undefined ? {} : { resetsAt }),
+      },
+    ];
+  });
+}
 
 /** Local installs launch the `copilot` binary directly with no registry id. */
 export const isGitHubCopilotAgent = (
@@ -95,7 +142,11 @@ function copilotToolIdentity(data: Record<string, unknown>): CopilotToolIdentity
     : undefined;
 }
 
-export function makeCopilotSubagentRouting() {
+export function makeCopilotSubagentRouting(
+  options: {
+    readonly onUsageLimits?: (update: ProviderUsageLimitsUpdate) => Effect.Effect<void>;
+  } = {},
+) {
   const sessions = new Map<string, CopilotSessionAttribution>();
   const session = (sessionId: string) => {
     let current = sessions.get(sessionId);
@@ -186,6 +237,12 @@ export function makeCopilotSubagentRouting() {
             sessionId: event.sessionId,
             state: event.type === "assistant.idle" ? "idle" : "running",
           });
+        }
+        case "assistant.usage": {
+          const windows = copilotQuotaWindows(data.quotaSnapshots);
+          return windows.length === 0 || options.onUsageLimits === undefined
+            ? Effect.void
+            : options.onUsageLimits({ windows });
         }
         default:
           return Effect.void;

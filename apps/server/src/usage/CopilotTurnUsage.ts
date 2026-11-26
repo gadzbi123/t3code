@@ -23,6 +23,10 @@ import * as ServerConfig from "../config.ts";
 const SOURCE_MESSAGE =
   "GitHub Copilot usage counts turns run in T3 Code since it began recording them; sessions run outside T3 Code are not included.";
 
+// Copilot names Claude versions with a dot (claude-sonnet-5.5); the rate table uses a dash.
+const copilotRateModel = (model: string) =>
+  model.startsWith("claude-") ? model.replaceAll(".", "-") : model;
+
 const decodeTurnUsage = Schema.decodeUnknownOption(Schema.fromJsonString(TurnTokenUsage));
 const encodeInstanceIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
@@ -99,11 +103,14 @@ const make = Effect.gen(function* () {
       }
       const cachedInputTokens = usage.cachedInputTokens ?? 0;
       const cacheCreationTokens = usage.cacheCreationTokens ?? 0;
+      const model = row.model ?? "unknown";
+      const rateModel = copilotRateModel(model);
       return [
         {
           provider: "copilot",
           timestampMs,
-          model: row.model ?? "unknown",
+          model,
+          ...(rateModel === model ? {} : { rateModel }),
           sessionId: row.provider_thread_id,
           totals: {
             uncachedInputTokens: Math.max(
@@ -139,6 +146,7 @@ export const layer = Layer.effect(CopilotTurnUsage, make);
 export const copilotTurnUsageReader: ProviderUsageReader<AcpRegistrySettings, CopilotTurnUsage> = {
   kind: "scan",
   provider: "copilot",
+  rateModel: copilotRateModel,
   scan: ({ instances, windowStartMs }) =>
     CopilotTurnUsage.pipe(Effect.flatMap((usage) => usage.scan({ instances, windowStartMs }))),
 };

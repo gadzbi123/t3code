@@ -39,7 +39,8 @@ conversation text.
 GitHub Copilot counts only turns run in T3 with a configured Copilot account, from the version of
 T3 that started recording them; Copilot sessions run outside T3 are not included. A turn whose
 tokens Copilot did not report separately, such as one that started while an earlier prompt was
-still open, is left out rather than estimated.
+still open, is left out rather than estimated. Its cost is the API-equivalent estimate for the
+model, not premium requests.
 
 Usage includes each configured account's history, including disabled accounts. Custom homes follow
 the account's home setting or its `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or `GROK_HOME` environment
@@ -179,6 +180,10 @@ or endpoint configurations do not report subscription limits.
 
 Muse Code reports its session and weekly windows and its tier once the Muse CLI has run in a thread.
 Until then it shows no limits. Readings are not kept across a server restart.
+
+GitHub Copilot reports its monthly premium request allowance with each model call, so it appears
+once Copilot has run a turn in T3. Unlimited allowances, such as chat on paid plans, are not shown.
+Readings are not kept across a server restart.
 
 API-key accounts may not report subscription limits. This also applies to Claude connections
 using a proxy through `ANTHROPIC_AUTH_TOKEN`.

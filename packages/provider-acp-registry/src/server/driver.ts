@@ -28,10 +28,18 @@ import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  makeAcpRegistryAdapterV2ForInstance,
+  type AcpRegistryAdapterV2DriverEnv,
+} from "./adapter.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import type {
+  ManagedServerProvider,
+  ProviderUsageLimitsReport,
+} from "@t3tools/provider-core/server/snapshot";
+import { makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   defaultProviderContinuationIdentity,
@@ -679,14 +687,34 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       environment,
       hostEnvironment,
     );
-    const orchestrationAdapter = yield* AcpRegistryAdapterV2Driver.create({
-      instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
-      config,
-    }).pipe(
+    // Only a running agent reports usage limits (Copilot, with each model call); readiness probes
+    // cannot read them, so each probe carries the latest reading forward.
+    const latestUsage = yield* Ref.make<ProviderUsageLimitsReport | undefined>(undefined);
+    const withLatestUsage = (provider: ServerProvider) =>
+      Ref.get(latestUsage).pipe(
+        Effect.map((report): ServerProvider =>
+          report === undefined
+            ? provider
+            : {
+                ...provider,
+                usageLimits: makeUsageLimits({
+                  checkedAt: report.checkedAt,
+                  windows: report.windows,
+                }),
+              },
+        ),
+      );
+    // The adapter is built before the snapshot its usage limit readings go to.
+    let applyUsageLimits: ManagedServerProvider["applyUsageLimits"] | undefined;
+    const orchestrationAdapter = yield* makeAcpRegistryAdapterV2ForInstance(
+      { instanceId, displayName, accentColor, environment, enabled, config },
+      {
+        onUsageLimits: (report) =>
+          Ref.set(latestUsage, report).pipe(
+            Effect.andThen(Effect.suspend(() => applyUsageLimits?.(report) ?? Effect.void)),
+          ),
+      },
+    ).pipe(
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
@@ -774,6 +802,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ),
       ),
       Effect.flatMap(withLiveRuntimeState),
+      Effect.flatMap(withLatestUsage),
     );
     const modelsToDiscover = Effect.fn("AcpRegistryDriver.modelsToDiscover")(function* (
       provider: ServerProvider,
@@ -1003,6 +1032,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           }),
       ),
     );
+    applyUsageLimits = snapshot.applyUsageLimits;
 
     const provideAcpManagementServices = <A, E>(
       effect: Effect.Effect<

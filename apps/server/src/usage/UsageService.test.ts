@@ -830,6 +830,19 @@ describe("UsageService", () => {
         const service = yield* UsageService.make;
         const first = yield* service.readSummary(WINDOW);
         const copilotBuckets = first.buckets.filter((bucket) => bucket.provider === "copilot");
+        // Priced as claude-sonnet-5-5: Copilot names it with a dot, the rate table with a dash.
+        assert.deepStrictEqual(
+          copilotBuckets.map(({ costSource, unpricedRecords }) => ({
+            costSource,
+            unpricedRecords,
+          })),
+          [{ costSource: "modelPriced", unpricedRecords: 0 }],
+        );
+        assert.closeTo(
+          copilotBuckets[0]?.costUsd ?? 0,
+          8 * 2e-6 + 50757 * 1e-7 + 50815 * 2.5e-6 + 65 * 1e-5,
+          1e-12,
+        );
         assert.deepStrictEqual(
           copilotBuckets.map(({ model, totals }) => ({ model, totals })),
           [
@@ -857,7 +870,21 @@ describe("UsageService", () => {
         yield* restarted.awaitPersisted;
       }).pipe(
         Effect.scoped,
-        Effect.provide(layerService({ prefix: "usage-copilot-turns", home, settings })),
+        Effect.provide(
+          layerService({
+            prefix: "usage-copilot-turns",
+            home,
+            settings,
+            ratesDocument: {
+              "claude-sonnet-5-5": {
+                input_cost_per_token: 2e-6,
+                output_cost_per_token: 1e-5,
+                cache_read_input_token_cost: 1e-7,
+                cache_creation_input_token_cost: 2.5e-6,
+              },
+            },
+          }),
+        ),
       );
     }),
   );
