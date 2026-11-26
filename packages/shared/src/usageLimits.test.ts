@@ -21,6 +21,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  limitPoolAgentName,
   paceOf,
   paceRemainingPercent,
   usesChatGptSharing,
@@ -1149,6 +1150,44 @@ describe("pools", () => {
       "env-a:hub:a",
       "env-a:hub:b",
     ]);
+  });
+
+  it("names an ACP Registry pool after its agent, and other pools after their driver", () => {
+    const premium = {
+      id: "premium_interactions",
+      kind: "monthly",
+      label: "Premium requests",
+      usedPercent: 9.1,
+    } as const;
+    const registryProvider = (id: string, displayName: string) =>
+      provider({
+        instanceId: ProviderInstanceId.make(id),
+        driver: ProviderDriverKind.make("acpRegistry"),
+        displayName,
+        usageLimits: { checkedAt, windows: [premium] },
+      });
+    const names = (providers: readonly ServerProvider[]) =>
+      collectLimitPools(
+        collectLimitAccounts(
+          new Map([[EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers } }]]),
+        ),
+        now,
+      ).map(limitPoolAgentName);
+    expect(names([registryProvider("copilot", "GitHub Copilot")])).toEqual(["GitHub Copilot"]);
+    expect(
+      names([
+        registryProvider("copilot", "GitHub Copilot"),
+        registryProvider("other", "Other Agent"),
+      ]),
+    ).toEqual([null]);
+    expect(
+      names([
+        provider({
+          displayName: "Work Codex",
+          usageLimits: { checkedAt, windows: [{ ...window, usedPercent: 10 }] },
+        }),
+      ]),
+    ).toEqual([null]);
   });
 });
 

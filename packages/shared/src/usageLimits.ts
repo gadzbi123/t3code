@@ -561,6 +561,17 @@ const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   other: 3,
 };
 
+/**
+ * The ACP Registry driver runs many agents, so a pool whose accounts are all one agent is named
+ * after it; other pools are named after their driver.
+ */
+export function limitPoolAgentName(pool: LimitPool): string | null {
+  if (pool.driver !== "acpRegistry") return null;
+  const names = new Set(pool.accounts.map((account) => account.displayName));
+  const [name] = names;
+  return names.size === 1 && name ? name : null;
+}
+
 export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
