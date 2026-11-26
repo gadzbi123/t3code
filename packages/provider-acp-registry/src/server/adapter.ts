@@ -283,8 +283,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         : isOpenCode
           ? { extractElicitationForm: extractOpenCodeElicitationForm }
           : {}),
-    // glm-acp-agent is the one agent whose per-turn usage a live probe has verified.
-    ...(isGlm ? { reportsPerTurnPromptUsage: true } : {}),
+    // Live probes verified these usage semantics (Copilot CLI 1.0.115 for Copilot).
+    ...(isGlm
+      ? { promptUsage: "perTurn" as const }
+      : isCopilot
+        ? { promptUsage: "sessionTotal" as const }
+        : {}),
     ...(watchKimiPromptOutcome === undefined
       ? {}
       : {

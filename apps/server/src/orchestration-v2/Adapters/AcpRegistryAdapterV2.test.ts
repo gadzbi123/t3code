@@ -2099,19 +2099,25 @@ describe("AcpRegistryAdapterV2", () => {
       const stale = yield* session.throughMarker("after stale idle");
       assert.isFalse(stale.some((event) => event.type === "turn.terminal"));
       const foreground = yield* session.throughMarker("after foreground idle");
-      const terminal = foreground.find((event) => event.type === "turn.terminal");
-      assert.isDefined(terminal, "the run settles once Copilot's foreground work is idle");
-      assert.equal(terminal?.type === "turn.terminal" ? terminal.status : null, "completed");
+      assert.isFalse(
+        foreground.some((event) => event.type === "turn.terminal"),
+        "the run waits briefly for the prompt response that carries usage",
+      );
+      yield* TestClock.adjust("1 second");
+      const terminal = yield* session.terminal;
+      assert.equal(terminal.status, "completed", "the run settles once foreground work is idle");
       yield* session.runtime.startTurn(session.turnInput(2));
-      const second = yield* session.throughMarker("after second idle");
-      const secondTerminal = second.find((event) => event.type === "turn.terminal");
-      assert.equal(secondTerminal?.type === "turn.terminal" ? secondTerminal.runOrdinal : null, 2);
+      yield* session.throughMarker("after second idle");
+      yield* TestClock.adjust("1 second");
+      const secondTerminal = yield* session.terminal;
+      assert.equal(secondTerminal.runOrdinal, 2);
     }).pipe(Effect.provide(layerTest)),
   );
 
   // Copilot wakes its root agent when a background subagent finishes, after the run settled.
   it.effect("does not drop Copilot's root reply when a finished background agent wakes it", () =>
     Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["wake"]);
       const sessionId = "copilot-session";
       const sessionEvent = (type: string) => ({
         type: "emit_inbound",
@@ -2162,7 +2168,7 @@ describe("AcpRegistryAdapterV2", () => {
           sessionEvent("assistant.idle"),
           update({ sessionUpdate: "session_info_update", title: "after foreground idle" }),
           // The background agent finishes; Copilot reads it and starts a new root turn.
-          sessionEvent("assistant.turn_start"),
+          { ...sessionEvent("assistant.turn_start"), label: "wake" },
           update({
             sessionUpdate: "tool_call",
             toolCallId: "read-agent-1",
@@ -2186,13 +2192,15 @@ describe("AcpRegistryAdapterV2", () => {
           },
           update({ sessionUpdate: "session_info_update", title: "after wake idle" }),
         ],
-        undefined,
+        gate,
         true,
         "github-copilot-cli",
       );
       yield* session.runtime.startTurn(session.turnInput(1));
-      const foreground = yield* session.throughMarker("after foreground idle");
-      assert.isDefined(foreground.find((event) => event.type === "turn.terminal"));
+      yield* session.throughMarker("after foreground idle");
+      yield* TestClock.adjust("1 second");
+      yield* session.terminal;
+      gate.release("wake");
       const wake = yield* session.throughMarker("after wake idle");
       assert.isTrue(
         session.offers.length > 0 || JSON.stringify(wake).includes("Agent 1 finished"),
@@ -2204,6 +2212,250 @@ describe("AcpRegistryAdapterV2", () => {
       assert.include(JSON.stringify(continuation.at(-1)), '"status":"completed"');
     }).pipe(Effect.provide(layerTest)),
   );
+
+  // Copilot CLI 1.0.115 sends assistant.idle just before the session/prompt response that carries
+  // usage, and that usage totals the session's prompts so far.
+  it.effect("records each Copilot turn's own usage from the response after assistant.idle", () =>
+    Effect.gen(function* () {
+      const sessionId = "copilot-session";
+      const sessionEvent = (type: string) => ({
+        type: "emit_inbound",
+        frame: {
+          kind: "notification",
+          method: "github.com/copilot/sessionEvent",
+          params: { sessionId, type, data: {} },
+        },
+      });
+      const update = (sessionUpdate: Record<string, unknown>) =>
+        claudeFrames.update(sessionId, sessionUpdate);
+      const reply = (text: string, usage: Record<string, number>) => [
+        {
+          type: "expect_outbound",
+          frame: { kind: "request", method: "session/prompt", params: "<any>" },
+        },
+        sessionEvent("assistant.turn_start"),
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
+        sessionEvent("assistant.idle"),
+        {
+          type: "emit_inbound",
+          frame: {
+            kind: "response",
+            method: "session/prompt",
+            result: { stopReason: "end_turn", usage },
+          },
+        },
+        update({ sessionUpdate: "session_info_update", title: `after ${text}` }),
+      ];
+      const session = yield* openClaudeReplaySession(
+        [
+          {
+            type: "expect_outbound",
+            frame: { kind: "request", method: "initialize", params: "<any>" },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              kind: "response",
+              method: "initialize",
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: "Copilot", version: "1.0.115" },
+                agentCapabilities: { loadSession: true },
+                authMethods: [],
+              },
+            },
+          },
+          {
+            type: "expect_outbound",
+            frame: { kind: "request", method: "session/new", params: "<any>" },
+          },
+          {
+            type: "emit_inbound",
+            frame: { kind: "response", method: "session/new", result: { sessionId } },
+          },
+          ...reply("ONE", {
+            inputTokens: 30991,
+            outputTokens: 7,
+            totalTokens: 30998,
+            thoughtTokens: 0,
+            cachedReadTokens: 0,
+            cachedWriteTokens: 30987,
+          }),
+          ...reply("TWO", {
+            inputTokens: 62049,
+            outputTokens: 12,
+            totalTokens: 62061,
+            thoughtTokens: 0,
+            cachedReadTokens: 30987,
+            cachedWriteTokens: 31054,
+          }),
+        ],
+        undefined,
+        false,
+        "github-copilot-cli",
+      );
+      const completedUsage = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+        events.flatMap((event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "completed"
+            ? [event.providerTurn.turnTokenUsage]
+            : [],
+        );
+      const complete = {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+      } as const;
+      yield* session.runtime.startTurn(session.turnInput(1));
+      assert.deepEqual(
+        completedUsage(yield* session.until((event) => event.type === "turn.terminal")),
+        [
+          {
+            ...complete,
+            inputTokens: 30991,
+            outputTokens: 7,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 30987,
+            reasoningTokens: 0,
+          },
+        ],
+      );
+      yield* session.runtime.startTurn(session.turnInput(2));
+      assert.deepEqual(
+        completedUsage(yield* session.until((event) => event.type === "turn.terminal")),
+        [
+          {
+            ...complete,
+            inputTokens: 31058,
+            outputTokens: 5,
+            cachedInputTokens: 30987,
+            cacheCreationTokens: 67,
+            reasoningTokens: 0,
+          },
+        ],
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  describe("Copilot turns waiting on a prompt response after assistant.idle", () => {
+    const sessionId = "copilot-session";
+    const sessionEvent = (type: string) => ({
+      type: "emit_inbound",
+      frame: {
+        kind: "notification",
+        method: "github.com/copilot/sessionEvent",
+        params: { sessionId, type, data: {} },
+      },
+    });
+    const marker = (title: string) =>
+      claudeFrames.update(sessionId, { sessionUpdate: "session_info_update", title });
+    const prompt = {
+      type: "expect_outbound",
+      frame: { kind: "request", method: "session/prompt", params: "<any>" },
+    };
+    const open = [
+      {
+        type: "expect_outbound",
+        frame: { kind: "request", method: "initialize", params: "<any>" },
+      },
+      {
+        type: "emit_inbound",
+        frame: {
+          kind: "response",
+          method: "initialize",
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Copilot", version: "1.0.115" },
+            agentCapabilities: { loadSession: true },
+            authMethods: [],
+          },
+        },
+      },
+      {
+        type: "expect_outbound",
+        frame: { kind: "request", method: "session/new", params: "<any>" },
+      },
+      {
+        type: "emit_inbound",
+        frame: { kind: "response", method: "session/new", result: { sessionId } },
+      },
+    ];
+
+    it.effect("does not settle foreground work that resumed while waiting", () =>
+      Effect.gen(function* () {
+        const gate = makeProviderReplayGate(["after wait"]);
+        const session = yield* openClaudeReplaySession(
+          [
+            ...open,
+            prompt,
+            sessionEvent("assistant.turn_start"),
+            sessionEvent("assistant.idle"),
+            sessionEvent("assistant.turn_start"),
+            marker("resumed"),
+            { ...marker("after wait"), label: "after wait" },
+            sessionEvent("assistant.idle"),
+          ],
+          gate,
+          false,
+          "github-copilot-cli",
+        );
+        yield* session.runtime.startTurn(session.turnInput(1));
+        yield* session.throughMarker("resumed");
+        yield* TestClock.adjust("1 second");
+        gate.release("after wait");
+        const waited = yield* session.throughMarker("after wait");
+        assert.isFalse(waited.some((event) => event.type === "turn.terminal"));
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* session.terminal).status, "completed");
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("reports usage unavailable when an earlier prompt never answered", () =>
+      Effect.gen(function* () {
+        const session = yield* openClaudeReplaySession(
+          [
+            ...open,
+            prompt,
+            sessionEvent("assistant.turn_start"),
+            sessionEvent("assistant.idle"),
+            marker("unanswered idle"),
+            prompt,
+            sessionEvent("assistant.turn_start"),
+            sessionEvent("assistant.idle"),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: {
+                  stopReason: "end_turn",
+                  usage: { inputTokens: 62049, outputTokens: 12, totalTokens: 62061 },
+                },
+              },
+            },
+          ],
+          undefined,
+          false,
+          "github-copilot-cli",
+        );
+        yield* session.runtime.startTurn(session.turnInput(1));
+        yield* session.throughMarker("unanswered idle");
+        yield* TestClock.adjust("1 second");
+        yield* session.terminal;
+        yield* session.runtime.startTurn(session.turnInput(2));
+        const events = yield* session.until((event) => event.type === "turn.terminal");
+        const completed = events.find(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        assert.deepEqual(
+          completed?.type === "provider_turn.updated"
+            ? completed.providerTurn.turnTokenUsage
+            : null,
+          { usageScope: "main_agent", usageStatus: "unavailable", hasSubagents: false },
+        );
+      }).pipe(Effect.provide(layerTest)),
+    );
+  });
 
   // regression: #38599 Hermes replies on its own when a background process it started exits
   it.effect.each([

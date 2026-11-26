@@ -1259,7 +1259,7 @@ describe("AcpAdapterV2", () => {
         flavor: {
           driver: ACP_TEST_DRIVER,
           capabilities: AcpProviderCapabilitiesV2,
-          reportsPerTurnPromptUsage: true,
+          promptUsage: "perTurn",
           enablePostSettleContinuation: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
@@ -1360,6 +1360,130 @@ describe("AcpAdapterV2", () => {
         outputTokens: 30,
       });
       assert.equal(promptOrdinal, 2, "continuation turn must not dispatch session/prompt");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("reports each prompt's growth for agents whose usage totals the session", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("acp-test-usage-session-total");
+      const threadId = ThreadId.make("thread-acp-usage-session-total");
+      let promptOrdinal = 0;
+      // Two Copilot CLI 1.0.115 responses from one live session, then totals below ones already
+      // counted, as a response that arrives out of order would carry.
+      const promptUsages = [
+        {
+          inputTokens: 30991,
+          outputTokens: 7,
+          totalTokens: 30998,
+          thoughtTokens: 0,
+          cachedReadTokens: 0,
+          cachedWriteTokens: 30987,
+        },
+        {
+          inputTokens: 62049,
+          outputTokens: 12,
+          totalTokens: 62061,
+          thoughtTokens: 0,
+          cachedReadTokens: 30987,
+          cachedWriteTokens: 31054,
+        },
+        {
+          inputTokens: 31122,
+          outputTokens: 6,
+          totalTokens: 31128,
+          thoughtTokens: 0,
+          cachedReadTokens: 30266,
+          cachedWriteTokens: 852,
+        },
+      ];
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          promptUsage: "sessionTotal",
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              prompt: () => {
+                promptOrdinal += 1;
+                const usage = promptUsages[promptOrdinal - 1];
+                if (usage === undefined) return Effect.die("Unexpected prompt");
+                return Effect.succeed({ stopReason: "end_turn" as const, usage });
+              },
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-usage-session-total"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      const completedUsage = (ordinal: number) =>
+        Effect.gen(function* () {
+          yield* runtime.startTurn(
+            makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
+          );
+          const events = Array.from(
+            yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+            ),
+          );
+          const completed = events.find(
+            (event) =>
+              event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+          );
+          return completed?.type === "provider_turn.updated"
+            ? completed.providerTurn.turnTokenUsage
+            : null;
+        });
+      const complete = {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+      } as const;
+      assert.deepEqual(yield* completedUsage(1), {
+        ...complete,
+        inputTokens: 30991,
+        outputTokens: 7,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 30987,
+        reasoningTokens: 0,
+      });
+      assert.deepEqual(yield* completedUsage(2), {
+        ...complete,
+        inputTokens: 31058,
+        outputTokens: 5,
+        cachedInputTokens: 30987,
+        cacheCreationTokens: 67,
+        reasoningTokens: 0,
+      });
+      assert.deepEqual(yield* completedUsage(3), {
+        ...complete,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 0,
+        reasoningTokens: 0,
+      });
     }).pipe(Effect.provide(layerTest)),
   );
   it.live("fails an end_turn the outcome check rejects and restarts before the next turn", () =>
@@ -1668,7 +1792,7 @@ describe("AcpAdapterV2", () => {
         flavor: {
           driver: ACP_TEST_DRIVER,
           capabilities: AcpProviderCapabilitiesV2,
-          reportsPerTurnPromptUsage: true,
+          promptUsage: "perTurn",
           preserveRuntimeOnSettledInterrupt: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
@@ -1757,7 +1881,7 @@ describe("AcpAdapterV2", () => {
         flavor: {
           driver: ACP_TEST_DRIVER,
           capabilities: AcpProviderCapabilitiesV2,
-          reportsPerTurnPromptUsage: true,
+          promptUsage: "perTurn",
           terminateRuntimeProcessGroupOnInterrupt: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,

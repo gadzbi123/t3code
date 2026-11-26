@@ -154,6 +154,9 @@ const ACP_OPEN_REPLY_QUIET_LIMIT: Duration.Input = "2 minutes";
 const ACP_BUSY_PROMPT_RETRY_INTERVAL: Duration.Input = "1 second";
 // Agents such as omp advertise a loaded session's commands shortly after answering session/load.
 const ACP_LOADED_COMMANDS_WAIT: Duration.Input = "2 seconds";
+// Copilot answers session/prompt, with its usage, right after its foreground idle unless an async
+// shell or background agent still holds the prompt.
+const ACP_IDLE_PROMPT_RESPONSE_WAIT: Duration.Input = "1 second";
 const ACP_PROMPT_INACTIVITY_SLICE_MILLIS = 60_000;
 const ACP_HOST_SLEEP_TOLERANCE_MILLIS = 10_000;
 
@@ -372,8 +375,57 @@ function addAcpUsage(
   };
 }
 
+interface AcpSessionUsageLedger {
+  /** Highest totals seen so far. */
+  seen: EffectAcpSchema.Usage | undefined;
+  /** Prompts sent that have not answered yet. */
+  open: number;
+  starts: number;
+  /** A prompt ended without totals, so tokens no prompt can own are in the next ones. */
+  gap: boolean;
+}
+
 /**
- * Maps one per-turn usage sample (flavors with reportsPerTurnPromptUsage)
+ * Splits one `sessionTotal` response into its growth past the highest totals seen so far and
+ * the new highest totals. Measuring from the highest keeps responses that arrive out of order
+ * from counting the same tokens twice.
+ */
+function acpSessionTotalUsageGrowth(
+  seen: EffectAcpSchema.Usage | undefined,
+  current: EffectAcpSchema.Usage,
+): { readonly growth: EffectAcpSchema.Usage; readonly seen: EffectAcpSchema.Usage } {
+  const grown = (now: number | null | undefined, before: number | null | undefined) =>
+    now == null ? undefined : Math.max(0, now - (before ?? 0));
+  const highest = (now: number | null | undefined, before: number | null | undefined) =>
+    now == null ? (before ?? undefined) : Math.max(now, before ?? 0);
+  const grownThought = grown(current.thoughtTokens, seen?.thoughtTokens);
+  const grownCachedRead = grown(current.cachedReadTokens, seen?.cachedReadTokens);
+  const grownCachedWrite = grown(current.cachedWriteTokens, seen?.cachedWriteTokens);
+  const highestThought = highest(current.thoughtTokens, seen?.thoughtTokens);
+  const highestCachedRead = highest(current.cachedReadTokens, seen?.cachedReadTokens);
+  const highestCachedWrite = highest(current.cachedWriteTokens, seen?.cachedWriteTokens);
+  return {
+    growth: {
+      totalTokens: grown(current.totalTokens, seen?.totalTokens) ?? 0,
+      inputTokens: grown(current.inputTokens, seen?.inputTokens) ?? 0,
+      outputTokens: grown(current.outputTokens, seen?.outputTokens) ?? 0,
+      ...(grownThought === undefined ? {} : { thoughtTokens: grownThought }),
+      ...(grownCachedRead === undefined ? {} : { cachedReadTokens: grownCachedRead }),
+      ...(grownCachedWrite === undefined ? {} : { cachedWriteTokens: grownCachedWrite }),
+    },
+    seen: {
+      totalTokens: highest(current.totalTokens, seen?.totalTokens) ?? 0,
+      inputTokens: highest(current.inputTokens, seen?.inputTokens) ?? 0,
+      outputTokens: highest(current.outputTokens, seen?.outputTokens) ?? 0,
+      ...(highestThought === undefined ? {} : { thoughtTokens: highestThought }),
+      ...(highestCachedRead === undefined ? {} : { cachedReadTokens: highestCachedRead }),
+      ...(highestCachedWrite === undefined ? {} : { cachedWriteTokens: highestCachedWrite }),
+    },
+  };
+}
+
+/**
+ * Maps one per-turn usage sample (flavors with promptUsage)
  * directly onto TurnTokenUsage: the response's counters already cover exactly
  * this prompt.
  */
@@ -720,10 +772,11 @@ export interface AcpAdapterV2Flavor {
     readonly bound: Duration.Input;
   };
   /**
-   * The agent's PromptResponse.usage counters read per-turn. The ACP spec
-   * leaves usage semantics open, so this stays unset until proven live.
+   * How the agent's PromptResponse.usage counters read: `perTurn` covers exactly that prompt,
+   * `sessionTotal` covers every prompt its session ran in the current agent process. The ACP
+   * spec leaves usage semantics open, so this stays unset until proven live.
    */
-  readonly reportsPerTurnPromptUsage?: boolean;
+  readonly promptUsage?: "perTurn" | "sessionTotal";
   /** Antigravity 1.5+ usage: inputTokens leaves out cachedReadTokens, while outputTokens already includes thoughtTokens. */
   readonly geminiPromptUsage?: boolean;
   /**
@@ -1792,6 +1845,8 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  /** A prompt's usage could not be told apart from other prompts', so the turn's is unknown. */
+  promptUsageUnknown: boolean;
   backgroundFinalizeGeneration: number;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
   replyOpen: boolean;
@@ -3026,6 +3081,47 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         };
         let runtimeScope: Scope.Closeable | undefined;
         let runtime!: AcpSessionRuntime.AcpSessionRuntime["Service"];
+        // `sessionTotal` agents start their totals over in each new agent process. A prompt owns
+        // its growth only if no other prompt of the session ran meanwhile and every earlier one
+        // reported totals; otherwise its growth includes tokens it cannot be told apart from.
+        const sessionUsageLedgers = new WeakMap<
+          AcpSessionRuntime.AcpSessionRuntime["Service"],
+          Map<string, AcpSessionUsageLedger>
+        >();
+        const startSessionTotalPrompt = (
+          promptRuntime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+          sessionId: string,
+        ) => {
+          if (flavor.promptUsage !== "sessionTotal") return undefined;
+          const ledgers =
+            sessionUsageLedgers.get(promptRuntime) ?? new Map<string, AcpSessionUsageLedger>();
+          sessionUsageLedgers.set(promptRuntime, ledgers);
+          const ledger = ledgers.get(sessionId) ?? {
+            seen: undefined,
+            open: 0,
+            starts: 0,
+            gap: false,
+          };
+          ledgers.set(sessionId, ledger);
+          const alone = ledger.open === 0 && !ledger.gap;
+          const start = ++ledger.starts;
+          ledger.open += 1;
+          let settled = false;
+          /** This prompt's own usage, or undefined when it cannot be separated from others'. */
+          return (usage: EffectAcpSchema.Usage | null | undefined) => {
+            if (settled) return undefined;
+            settled = true;
+            ledger.open -= 1;
+            if (usage == null) {
+              ledger.gap = true;
+              return undefined;
+            }
+            const { growth, seen } = acpSessionTotalUsageGrowth(ledger.seen, usage);
+            ledger.seen = seen;
+            ledger.gap = false;
+            return alone && ledger.starts === start ? growth : undefined;
+          };
+        };
         let runtimeMcpBridge: AcpMcpOverAcpBridge | undefined;
         yield* Effect.addFinalizer(() =>
           runtimeScope === undefined
@@ -7865,7 +7961,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       context.workAccepted = true;
                     } else if (context.workAccepted) {
                       yield* Deferred.succeed(context.foregroundIdle, undefined);
-                      yield* finalizeTurn(context, "completed");
+                      if (
+                        flavor.promptUsage === undefined ||
+                        (yield* Deferred.isDone(context.promptWireSettled))
+                      ) {
+                        yield* finalizeTurn(context, "completed");
+                        return;
+                      }
+                      yield* Deferred.await(context.promptWireSettled).pipe(
+                        Effect.timeoutOption(ACP_IDLE_PROMPT_RESPONSE_WAIT),
+                        Effect.andThen(
+                          runRuntimeCallbackAtGeneration(
+                            handlerGeneration,
+                            // Foreground work that resumed meanwhile settles on its own idle.
+                            Effect.suspend(() =>
+                              context.finalized ||
+                              context.interrupted ||
+                              rootForegroundWork === "running"
+                                ? Effect.void
+                                : finalizeTurn(context, "completed"),
+                            ),
+                          ),
+                        ),
+                        Effect.forkIn(sessionScope),
+                      );
                     }
                   }),
                 ).pipe(Effect.asVoid),
@@ -8679,7 +8798,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 // The prompt tap only captures usage for flavors that declared
                 // per-turn counters, so undeclared agents stay unavailable here.
                 turnTokenUsage: acpPerTurnPromptUsage(
-                  context.promptUsage,
+                  context.promptUsageUnknown ? undefined : context.promptUsage,
                   context.subagents.size > 0,
                   status,
                   flavor.geminiPromptUsage,
@@ -9420,6 +9539,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
           const superseded = () => context.promptSequence !== sequence;
+          // Bound to this runtime: a replacement can be installed before the response arrives.
+          const ownSessionTotalUsage = startSessionTotalPrompt(runtime, context.nativeThreadId);
           const rollbackOfferedAppContext = () => {
             if (
               settle.appContext?.offered !== undefined &&
@@ -9429,13 +9550,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           };
           return prompt(superseded).pipe(
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : Effect.sync(() => ownSessionTotalUsage?.(undefined)),
+            ),
             // Settle the wire before the completion callback's permit so a settled-soft
             // Stop sees the native return. Capture usage only before finalize: a late
             // response must not flip a settled turn.
             Effect.tap((result) =>
               Effect.suspend(() => {
-                if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
-                  context.promptUsage = addAcpUsage(context.promptUsage, result.usage);
+                // A late response still moves the session's totals on.
+                const usage =
+                  ownSessionTotalUsage === undefined
+                    ? result.usage
+                    : ownSessionTotalUsage(result.usage);
+                if (flavor.promptUsage !== undefined && !context.finalized) {
+                  if (ownSessionTotalUsage !== undefined && usage === undefined) {
+                    context.promptUsageUnknown = true;
+                  }
+                  context.promptUsage = addAcpUsage(context.promptUsage, usage);
                 }
                 return superseded()
                   ? Effect.void
@@ -9873,6 +10007,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              promptUsageUnknown: false,
               backgroundFinalizeGeneration: 0,
               replyOpen: false,
               nativePromptId: undefined,
