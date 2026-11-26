@@ -44,6 +44,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as CodexUsageHistory from "./CodexUsageHistory.ts";
+import * as CopilotTurnUsage from "./CopilotTurnUsage.ts";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -201,6 +202,7 @@ const layerService = (input: {
     Layer.provideMerge(AntigravityUsage.layer),
     Layer.provideMerge(MuseUsageHome.layer),
     Layer.provideMerge(ProviderHostLive.layer),
+    Layer.provideMerge(CopilotTurnUsage.layer),
     Layer.provideMerge(CodexUsageHistory.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
     Layer.provideMerge(Layer.mock(BackgroundPolicy.BackgroundPolicy)({})),
     Layer.provideMerge(
@@ -702,6 +704,160 @@ describe("UsageService", () => {
       }).pipe(
         Effect.scoped,
         Effect.provide(layerService({ prefix: "usage-compressed-codex", home, settings })),
+      );
+    }),
+  );
+
+  it.effect("counts Copilot turns recorded by T3 once, by model, for Copilot instances only", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      const settings = {
+        providerInstances: {
+          [ProviderInstanceId.make("copilot")]: {
+            driver: ProviderDriverKind.make("acpRegistry"),
+            config: { agentId: "github-copilot-cli" },
+          },
+          [ProviderInstanceId.make("devin")]: {
+            driver: ProviderDriverKind.make("acpRegistry"),
+            config: { agentId: "devin" },
+          },
+        },
+      };
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const seedThread = (instance: string) =>
+          sql`INSERT INTO orchestration_v2_projection_provider_threads ${sql.insert({
+            provider_thread_id: `provider-thread-${instance}`,
+            thread_id: `thread-${instance}`,
+            provider: instance,
+            status: "idle",
+            updated_at: "2026-08-01T10:00:00Z",
+            payload_json: "{}",
+          })}`;
+        const seedTurn = (
+          instance: string,
+          ordinal: number,
+          completedAt: string,
+          turnTokenUsage: Record<string, unknown>,
+        ) =>
+          Effect.gen(function* () {
+            const id = `${instance}-${ordinal}`;
+            yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+              run_id: `run-${id}`,
+              thread_id: `thread-${instance}`,
+              ordinal,
+              provider: instance,
+              provider_thread_id: `provider-thread-${instance}`,
+              status: "completed",
+              requested_at: completedAt,
+              payload_json: encodeUnknownJsonString({
+                modelSelection: { instanceId: instance, model: "claude-sonnet-5.5" },
+              }),
+            })}`;
+            yield* sql`INSERT INTO orchestration_v2_projection_run_attempts ${sql.insert({
+              attempt_id: `attempt-${id}`,
+              thread_id: `thread-${instance}`,
+              run_id: `run-${id}`,
+              attempt_ordinal: 1,
+              root_node_id: `node-${id}`,
+              provider: instance,
+              provider_thread_id: `provider-thread-${instance}`,
+              status: "completed",
+              payload_json: "{}",
+            })}`;
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_turns ${sql.insert({
+              provider_turn_id: `turn-${id}`,
+              thread_id: `thread-${instance}`,
+              provider_thread_id: `provider-thread-${instance}`,
+              node_id: `node-${id}`,
+              run_attempt_id: `attempt-${id}`,
+              ordinal,
+              status: "completed",
+              completed_at: completedAt,
+              payload_json: encodeUnknownJsonString({ turnTokenUsage }),
+            })}`;
+          });
+        const usage = (counters: Record<string, number>) => ({
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          reasoningTokens: 0,
+          ...counters,
+        });
+        yield* seedThread("copilot");
+        yield* seedThread("devin");
+        // Two live Copilot CLI 1.0.115 turns; the second reads the cache the first wrote.
+        yield* seedTurn(
+          "copilot",
+          1,
+          "2026-08-01T10:00:00.000Z",
+          usage({
+            inputTokens: 50761,
+            outputTokens: 14,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 50757,
+          }),
+        );
+        yield* seedTurn(
+          "copilot",
+          2,
+          "2026-08-01T10:00:30.000Z",
+          usage({
+            inputTokens: 50819,
+            outputTokens: 51,
+            cachedInputTokens: 50757,
+            cacheCreationTokens: 58,
+          }),
+        );
+        yield* seedTurn("copilot", 3, "2026-08-01T10:01:00.000Z", {
+          usageScope: "main_agent",
+          usageStatus: "unavailable",
+          hasSubagents: false,
+        });
+        yield* seedTurn(
+          "copilot",
+          4,
+          "2026-07-01T10:00:00.000Z",
+          usage({ inputTokens: 900, outputTokens: 900 }),
+        );
+        yield* seedTurn(
+          "devin",
+          1,
+          "2026-08-01T10:00:00.000Z",
+          usage({ inputTokens: 700, outputTokens: 700 }),
+        );
+
+        const service = yield* UsageService.make;
+        const first = yield* service.readSummary(WINDOW);
+        const copilotBuckets = first.buckets.filter((bucket) => bucket.provider === "copilot");
+        assert.deepStrictEqual(
+          copilotBuckets.map(({ model, totals }) => ({ model, totals })),
+          [
+            {
+              model: "claude-sonnet-5.5",
+              totals: {
+                uncachedInputTokens: 8,
+                cachedInputTokens: 50757,
+                cacheCreationTokens: 50815,
+                outputTokens: 65,
+                reasoningTokens: 0,
+              },
+            },
+          ],
+        );
+        assert.isFalse(first.buckets.some((bucket) => bucket.totals.outputTokens >= 700));
+        assert.match(
+          first.sources.find((source) => source.fingerprint.provider === "copilot")?.message ?? "",
+          /turns run in T3 Code/,
+        );
+        assert.deepStrictEqual((yield* service.readSummary(WINDOW)).buckets, first.buckets);
+        yield* service.awaitPersisted;
+        const restarted = yield* UsageService.make;
+        assert.deepStrictEqual((yield* restarted.readSummary(WINDOW)).buckets, first.buckets);
+        yield* restarted.awaitPersisted;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerService({ prefix: "usage-copilot-turns", home, settings })),
       );
     }),
   );

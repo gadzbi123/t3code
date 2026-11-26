@@ -16,6 +16,7 @@ import type {
   ProviderUsageReaderEnv,
 } from "@t3tools/provider-core/server/driver";
 import { KiroDriver, type KiroDriverEnv } from "@t3tools/provider-kiro/server";
+import { copilotTurnUsageReader } from "../usage/CopilotTurnUsage.ts";
 
 export type BuiltInDriversEnv =
   | AcpRegistryDriverEnv
@@ -44,7 +45,11 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   AcpRegistryDriver,
 ];
 
+// The registry driver serves many agents; only Copilot's turns, recorded by T3 Code, count as usage.
+const AcpRegistryUsageDriver = { ...AcpRegistryDriver, usage: copilotTurnUsageReader };
+
 export type BuiltInUsageReadersEnv =
+  | ProviderUsageReaderEnv<typeof AcpRegistryUsageDriver>
   | ProviderUsageReaderEnv<typeof ClaudeDriver>
   | ProviderUsageReaderEnv<typeof CodexDriver>
   | ProviderUsageReaderEnv<typeof GrokDriver>
@@ -66,4 +71,5 @@ export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<
   MuseDriver,
   AntigravityDriver,
   CursorDriver,
+  AcpRegistryUsageDriver,
 ];
